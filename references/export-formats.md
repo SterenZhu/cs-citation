@@ -56,6 +56,6 @@ Use Zotero RDF only when explicitly requested. Emit an item per work, ordered au
 ## Missing metadata and duplicates
 
 - Leave absent pages, issue, volume, DOI or abstract absent.
-- Deduplicate exact DOI records and title-equivalent versions.
+- Match stable identifiers first. If a record lacks a DOI, use the normalized title, first author, year and publication context to resolve unambiguous matches. Keep distinct DOIs and ambiguous matches separate.
 - Prefer archival journal/conference metadata over a duplicate preprint record, while retaining the alternate arXiv ID in review notes when useful.
 - Do not overwrite a venue's official BibTeX blindly: compare it with DOI/DBLP metadata and preserve the canonical title and author order.

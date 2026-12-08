@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -174,6 +175,40 @@ class MetadataParsingTests(unittest.TestCase):
         self.assertEqual(result[0].doi, "10.1000/final")
 
 
+class ReferenceIdentityTests(unittest.TestCase):
+    def test_same_doi_merges_title_variants_and_keeps_index_metadata(self):
+        crossref = candidate(title="The baseline study", doi="https://doi.org/10.1000/Example")
+        pubmed = candidate(
+            title="Baseline study", doi="10.1000/example", pmid="12345",
+            publication_types=["Clinical Trial"], abstract="The study compared two groups.",
+        )
+        records = MODULE.dedupe([crossref, pubmed])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].key, "doi:10.1000/example")
+        self.assertEqual(records[0].pmid, "12345")
+        self.assertEqual(records[0].publication_types, ["Clinical Trial"])
+
+    def test_same_title_with_different_dois_remains_distinct(self):
+        first = candidate(title="External Validation", doi="10.1000/first", year="2024")
+        second = candidate(title="External Validation", doi="10.1000/second", year="2025")
+        self.assertEqual(MODULE.dedupe([first, second]), [first, second])
+        self.assertNotEqual(first.key, second.key)
+
+    def test_ambiguous_metadata_fallback_preserves_a_doi_less_record(self):
+        first = candidate(title="External Validation", doi="10.1000/first")
+        second = candidate(title="External Validation", doi="10.1000/second")
+        unresolved = candidate(title="External Validation", doi="")
+        self.assertEqual(MODULE.dedupe([unresolved, first, second]), [unresolved, first, second])
+
+    def test_unambiguous_metadata_fallback_links_a_doi_less_record(self):
+        indexed = candidate(doi="", dblp_key="conf/example/Smith", authors=["Alice Smith", "Rui Chen"])
+        published = candidate(doi="10.1000/published")
+        records = MODULE.dedupe([indexed, published])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].doi, "10.1000/published")
+        self.assertEqual(records[0].dblp_key, "conf/example/Smith")
+
+
 class ScopeAndInputTests(unittest.TestCase):
     def test_scope_filters_publication_types(self):
         journal = candidate(type="journal-article")
@@ -211,6 +246,46 @@ class ScopeAndInputTests(unittest.TestCase):
             code = MODULE.main(["--arxiv", "2601.01234", "--output-file", str(output), "--sleep", "0"])
         self.assertEqual(code, 4)
         self.assertFalse(output.exists())
+
+
+class ExportProtectionTests(unittest.TestCase):
+    def existing_export(self):
+        with tempfile.NamedTemporaryFile(dir=SCRIPT.parent.parent, suffix=".bib", delete=False) as handle:
+            handle.write(b"prior references")
+        output = Path(handle.name)
+        self.addCleanup(output.unlink, missing_ok=True)
+        return output
+
+    def test_search_miss_or_outage_preserves_existing_bibliography_and_checkpoint(self):
+        for error, expected_code in ((None, 0), (TimeoutError("simulated outage"), 4)):
+            with self.subTest(error=error):
+                output = self.existing_export()
+                checkpoint = MODULE.make_partial_path(output)
+                self.addCleanup(checkpoint.unlink, missing_ok=True)
+                checkpoint.write_text("prior checkpoint", encoding="utf-8")
+                with mock.patch.object(MODULE, "fetch_crossref", return_value=[], side_effect=error):
+                    code = MODULE.main([
+                        "--claim", "diagnostic accuracy", "--output-file", str(output),
+                        "--max-retries", "0", "--sleep", "0",
+                    ])
+                self.assertEqual(code, expected_code)
+                self.assertEqual(output.read_text(encoding="utf-8"), "prior references")
+                self.assertEqual(checkpoint.read_text(encoding="utf-8"), "prior checkpoint")
+
+    def test_failed_writer_does_not_replace_an_existing_export(self):
+        def fail_after_writing(records, path, allow_incomplete_authors):
+            path.write_text("partial data", encoding="utf-8")
+            raise OSError("simulated write failure")
+
+        output = self.existing_export()
+        with (
+            mock.patch.object(MODULE, "write_bibtex", side_effect=fail_after_writing),
+            self.assertRaises(OSError),
+        ):
+            MODULE.export_references([candidate()], output, "bibtex")
+
+        self.assertEqual(output.read_text(encoding="utf-8"), "prior references")
+        self.assertEqual(list(output.parent.glob(f".{output.name}.*.tmp")), [])
 
 
 class DiscoveryPreferenceTests(unittest.TestCase):
@@ -287,6 +362,47 @@ class MedicalDiscoveryTests(unittest.TestCase):
         self.assertEqual(parameters["mindate"], "2024/01/01")
         self.assertEqual(parameters["maxdate"], "2026/12/31")
         self.assertEqual(pubmed.call_args_list[1].args[1]["id"], "12345")
+
+    def test_clinical_rank_keeps_a_matched_validation_study_before_newer_reviews(self):
+        query = "diabetic retinopathy screening external validation"
+        year = MODULE.date.today().year
+        validation = candidate(
+            title="Prospective external validation of diabetic retinopathy screening",
+            year=str(year - 1),
+            publication_types=["Validation Study"],
+        )
+        other_trial = candidate(
+            title="Randomized clinical trial of bleeding prevention",
+            year=str(year),
+            publication_types=["Randomized Controlled Trial"],
+        )
+        reviews = [
+            candidate(
+                title=f"Diabetic retinopathy screening: a narrative review {index}",
+                year=str(year),
+                publication_types=["Review"],
+            )
+            for index in range(3)
+        ]
+        args = MODULE.parse_args(["--domain", "medical-ai"])
+        ranked = MODULE.rank_candidates([*reviews, other_trial, validation], args, query)
+        self.assertTrue(MODULE.clinical_search(args, query))
+        self.assertEqual(ranked[0], validation)
+        self.assertEqual(ranked[-1], other_trial)
+
+    def test_medication_recommendation_query_can_prioritize_a_trial(self):
+        query = "medication recommendation clinical drug interaction randomized trial"
+        args = MODULE.parse_args(["--domain", "medical-ai"])
+        trial = candidate(
+            title="Drug interaction medication recommendation pilot",
+            publication_types=["Randomized Controlled Trial"],
+        )
+        review = candidate(
+            title="Drug interaction medication recommendation review",
+            publication_types=["Review"],
+        )
+        self.assertEqual(MODULE.rank_candidates([review, trial], args, query)[0], trial)
+        self.assertFalse(MODULE.clinical_search(args, "offline clinical medication recommendation benchmark"))
 
     def test_conference_only_medical_search_skips_pubmed(self):
         query = "medical image segmentation"

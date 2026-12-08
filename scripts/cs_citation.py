@@ -16,8 +16,10 @@ import json
 import re
 import ssl
 import sys
+import tempfile
 import time
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable
@@ -155,15 +157,31 @@ class Candidate:
         return f"https://doi.org/{self.doi}" if self.doi else self.url
 
     @property
+    def identifiers(self) -> tuple[str, ...]:
+        doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", self.doi.strip(), flags=re.I)
+        arxiv = re.sub(r"v\d+$", "", normalize_arxiv_id(self.arxiv_id), flags=re.I)
+        return tuple(
+            f"{kind}:{value.casefold()}"
+            for kind, value in (("doi", doi), ("pmid", self.pmid.strip()), ("arxiv", arxiv), ("dblp", self.dblp_key.strip()))
+            if value
+        )
+
+    @property
+    def bibliographic_identity(self) -> tuple[str, str, str] | None:
+        title = re.sub(r"[\W_]", "", self.title.casefold())
+        if not (title and self.authors and re.fullmatch(r"[0-9]{4}", self.year)):
+            return None
+        author = "|".join(re.sub(r"[\W_]", "", part.casefold()) for part in split_author_parts(self.authors[0]))
+        return title, author, self.year
+
+    @property
     def key(self) -> str:
-        title_key = re.sub(r"[^a-z0-9]+", "", self.title.lower())
-        if title_key:
-            return title_key
-        if self.doi:
-            return self.doi.lower()
-        if self.arxiv_id:
-            return f"arxiv:{self.arxiv_id.lower()}"
-        return f"{self.journal.lower()}|{self.year}"
+        if self.identifiers:
+            return self.identifiers[0]
+        bibliography = self.bibliographic_identity
+        if bibliography:
+            return "|".join(("metadata", *bibliography, publication_kind(self.type), self.journal.casefold()))
+        return "|".join(("record", self.title, self.journal, self.year, self.source_catalog))
 
     @property
     def first_author(self) -> str:
@@ -1072,45 +1090,89 @@ def search_pubmed(
     return fetch_pubmed(pmids, email=email) if pmids else []
 
 
+def reference_quality(item: Candidate) -> tuple[int, bool, bool, int, bool]:
+    publication_rank = {"Journal": 4, "Conference": 4, "Book chapter": 3, "Report": 2}
+    return (
+        publication_rank.get(publication_kind(item.type), 1),
+        bool(item.doi),
+        not item.author_warnings,
+        len(item.authors),
+        bool(item.abstract),
+    )
+
+
+def merge_reference(first: Candidate, second: Candidate) -> Candidate:
+    best, other = (second, first) if reference_quality(second) > reference_quality(first) else (first, second)
+    same_edition = publication_kind(best.type) == publication_kind(other.type)
+    return replace(
+        best,
+        pmid=best.pmid or (other.pmid if same_edition else ""),
+        dblp_key=best.dblp_key or (other.dblp_key if same_edition else ""),
+        arxiv_id=best.arxiv_id or other.arxiv_id,
+        abstract=best.abstract or (other.abstract if same_edition else ""),
+        publication_types=list(dict.fromkeys(best.publication_types + (other.publication_types if same_edition else []))),
+    )
+
+
+def compatible_bibliography(first: Candidate, second: Candidate) -> bool:
+    first_ids = {identifier.split(":", 1)[0]: identifier for identifier in first.identifiers}
+    second_ids = {identifier.split(":", 1)[0]: identifier for identifier in second.identifiers}
+    if any(first_ids[kind] != second_ids[kind] for kind in first_ids.keys() & second_ids.keys()):
+        return False
+    first_kind, second_kind = publication_kind(first.type), publication_kind(second.type)
+    if first_kind == second_kind:
+        return bool(first.journal) and normalize_title(first.journal).casefold() == normalize_title(second.journal).casefold()
+    if first_kind == "Preprint" and second_kind in {"Journal", "Conference"}:
+        return not first.doi
+    if second_kind == "Preprint" and first_kind in {"Journal", "Conference"}:
+        return not second.doi
+    return False
+
+
 def dedupe(candidates: list[Candidate]) -> list[Candidate]:
-    output: list[Candidate] = []
+    # Secondary IDs can connect a record without a DOI to an indexed version.
+    dois_by_alias: dict[str, set[str]] = defaultdict(set)
+    for candidate in candidates:
+        identifiers = candidate.identifiers
+        if identifiers and identifiers[0].startswith("doi:"):
+            doi, *aliases = identifiers
+            for alias in aliases:
+                dois_by_alias[alias].add(doi)
+
+    records: list[Candidate | None] = []
     positions: dict[str, int] = {}
     for candidate in candidates:
-        if not candidate.key:
+        linked_dois = {doi for identifier in candidate.identifiers for doi in dois_by_alias.get(identifier, ())}
+        key = next(iter(linked_dois)) if not candidate.doi and len(linked_dois) == 1 else candidate.key
+        if not (candidate.identifiers or candidate.bibliographic_identity):
+            records.append(candidate)
+        elif key in positions:
+            position = positions[key]
+            records[position] = merge_reference(records[position], candidate)
+        else:
+            positions[key] = len(records)
+            records.append(candidate)
+
+    # Metadata ties are useful when an ID is absent, but ambiguous matches stay separate.
+    by_bibliography: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    for position, candidate in enumerate(records):
+        if candidate is not None and candidate.bibliographic_identity:
+            by_bibliography[candidate.bibliographic_identity].append(position)
+    for position in range(len(records)):
+        candidate = records[position]
+        if candidate is None or candidate.doi or not candidate.bibliographic_identity:
             continue
-        if candidate.key not in positions:
-            positions[candidate.key] = len(output)
-            output.append(candidate)
-            continue
-        existing_index = positions[candidate.key]
-        existing = output[existing_index]
-        type_rank = {
-            "journal-article": 4,
-            "proceedings-article": 4,
-            "conference-paper": 4,
-            "book-chapter": 3,
-            "report": 2,
-            "posted-content": 1,
-            "preprint": 1,
-            "informal-publication": 1,
-        }
-        existing_quality = (
-            type_rank.get(existing.type, 0),
-            bool(existing.doi),
-            not existing.author_warnings,
-            len(existing.authors),
-            bool(existing.abstract),
-        )
-        candidate_quality = (
-            type_rank.get(candidate.type, 0),
-            bool(candidate.doi),
-            not candidate.author_warnings,
-            len(candidate.authors),
-            bool(candidate.abstract),
-        )
-        if candidate_quality > existing_quality:
-            output[existing_index] = candidate
-    return output
+        matches = []
+        for other_position in by_bibliography[candidate.bibliographic_identity]:
+            other = records[other_position]
+            if other_position != position and other is not None and compatible_bibliography(candidate, other):
+                matches.append(other_position)
+        if len(matches) == 1:
+            first, second = sorted((position, matches[0]))
+            records[first] = merge_reference(records[first], records[second])
+            records[second] = None
+
+    return [candidate for candidate in records if candidate is not None]
 
 
 def author_integrity_issues(candidates: list[Candidate]) -> list[str]:
@@ -1500,19 +1562,71 @@ def build_segments(args: argparse.Namespace) -> list[Segment]:
     return segments
 
 
-def rank_candidates(candidates: list[Candidate], args: argparse.Namespace) -> list[Candidate]:
+def clinical_search(args: argparse.Namespace, query: str) -> bool:
+    if args.domain != "medical-ai" or args.scope in {"conference", "preprint"}:
+        return False
+    query = query.casefold()
+    if re.search(r"\b(?:benchmark|offline)\b", query):
+        return False
+    return bool(re.search(
+        r"\b(?:diagnos\w*|screening|clinical|patient\w*|prescribing|adverse|trial|cohort|external validation)\b",
+        query,
+    ))
+
+
+def medical_topic_words(text: str) -> set[str]:
+    generic = {
+        "after", "based", "using", "with", "from", "that", "this", "into", "among", "model",
+        "system", "artificial", "intelligence", "study", "clinical", "patient", "accuracy",
+        "multicenter", "external", "validation", "evaluation", "diagnostic", "diagnosis",
+        "prospective", "retrospective", "randomized", "controlled", "trial", "review", "systematic", "research",
+    }
+    words = {word.removesuffix("s") for word in re.findall(r"[a-z]{4,}", text.casefold())}
+    return words - generic
+
+
+def clinical_design_matches(item: Candidate, query: str) -> bool:
+    description = " ".join([item.title, *item.publication_types]).casefold().replace("-", " ")
+    if re.search(r"\bguidelines?\b", query):
+        return bool(re.search(r"\bguideline\b", description))
+    if re.search(r"\b(?:systematic review|meta analysis|review)\b", query):
+        return bool(re.search(r"\b(?:review|meta analysis)\b", description))
+    if re.search(r"\b(?:review|meta analysis|guideline|editorial|comment)\b", description):
+        return False
+    if re.search(r"\b(?:randomi[sz]ed|trial)\b", query):
+        return bool(re.search(r"\b(?:randomi[sz]ed|trial)\b", description))
+    return bool(re.search(
+        r"\b(?:validation|diagnostic accuracy|diagnostic test accuracy|screening accuracy|"
+        r"clinical trial|multicent\w+|prospective|retrospective|cohort|observational)\b",
+        description,
+    ))
+
+
+def clinical_priority(item: Candidate, query: str, topic: set[str]) -> tuple[bool, bool, int, int]:
+    title_matches = topic & medical_topic_words(item.title)
+    all_matches = title_matches | (topic & medical_topic_words(item.abstract))
+    topical = not topic or (bool(title_matches) and len(all_matches) * 2 >= len(topic))
+    return topical, topical and clinical_design_matches(item, query), len(title_matches), len(all_matches)
+
+
+def rank_candidates(
+    candidates: list[Candidate], args: argparse.Namespace, clinical_query: str = "",
+) -> list[Candidate]:
     """Apply discovery preferences before the per-claim result limit."""
     if args.domain not in COMPUTING_DOMAINS and not args.prefer_venue:
         return candidates
 
     current_year = date.today().year
     recent_from_year = min(current_year, args.to_year or current_year) - 4
+    normalized_query = clinical_query.casefold().replace("-", " ")
+    topic = medical_topic_words(normalized_query)
 
-    def priority(candidate: Candidate) -> tuple[bool, bool, int]:
+    def priority(candidate: Candidate) -> tuple:
         year = int(candidate.year) if re.fullmatch(r"[0-9]{4}", candidate.year) else 0
         recent = args.domain in COMPUTING_DOMAINS and recent_from_year <= year <= current_year
         preferred = bool(args.prefer_venue) and venue_allowed(candidate, args.prefer_venue)
-        return recent, preferred, year if recent else 0
+        clinical_rank = clinical_priority(candidate, normalized_query, topic) if clinical_query else ()
+        return (*clinical_rank, recent, preferred, year if recent else 0)
 
     return sorted(candidates, key=priority, reverse=True)
 
@@ -1524,6 +1638,7 @@ def search_segment(segment: Segment, args: argparse.Namespace) -> tuple[list[Can
     seen_queries: set[str] = set()
     ranked: list[Candidate] = []
     use_pubmed = args.domain == "medical-ai" and args.scope in {"broad", "journal", "peer-reviewed"}
+    clinical_query = segment.search_query if clinical_search(args, segment.search_query) else ""
     for query in queries:
         normalized_query = query.strip().lower()
         if not normalized_query or normalized_query in seen_queries:
@@ -1611,9 +1726,15 @@ def search_segment(segment: Segment, args: argparse.Namespace) -> tuple[list[Can
                     and year_allowed(candidate, args.from_year, args.to_year)
                 ):
                     candidates.append(candidate)
-        ranked = rank_candidates(dedupe(candidates), args)
+        ranked = rank_candidates(dedupe(candidates), args, clinical_query)
         preferred_found = sum(venue_allowed(item, args.prefer_venue) for item in ranked)
-        if len(ranked) >= args.per_segment and preferred_found >= args.per_segment:
+        enough_candidates = len(ranked) >= args.per_segment and preferred_found >= args.per_segment
+        if not enough_candidates:
+            continue
+        if not clinical_query:
+            break
+        normalized_query = clinical_query.casefold().replace("-", " ")
+        if ranked and clinical_priority(ranked[0], normalized_query, medical_topic_words(normalized_query))[1]:
             break
     return ranked[: args.per_segment], errors
 
@@ -1646,23 +1767,28 @@ def summarize_mapping(mapping: list[dict[str, Any]], references: list[Candidate]
     )
 
 
-def write_export_checkpoint(
-    outdir: Path,
-    base_path: Path,
-    export_format: str,
+def export_references(
     references: list[Candidate],
+    output_path: Path,
+    export_format: str,
     allow_incomplete_authors: bool = False,
-) -> Path:
-    partial_output = make_partial_path(base_path)
-    if export_format == "bibtex":
-        write_bibtex(references, partial_output, allow_incomplete_authors=allow_incomplete_authors)
-    elif export_format == "enw":
-        write_enw(references, partial_output, allow_incomplete_authors=allow_incomplete_authors)
-    elif export_format == "ris":
-        write_ris(references, partial_output, allow_incomplete_authors=allow_incomplete_authors)
-    else:
-        write_zotero_rdf(references, partial_output, allow_incomplete_authors=allow_incomplete_authors)
-    return partial_output
+) -> None:
+    writers = {
+        "bibtex": write_bibtex,
+        "enw": write_enw,
+        "ris": write_ris,
+        "zotero-rdf": write_zotero_rdf,
+    }
+    writer = writers[export_format]
+    with tempfile.NamedTemporaryFile(
+        dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp", delete=False,
+    ) as pending:
+        pending_path = Path(pending.name)
+    try:
+        writer(references, pending_path, allow_incomplete_authors=allow_incomplete_authors)
+        pending_path.replace(output_path)
+    finally:
+        pending_path.unlink(missing_ok=True)
 
 
 def write_final_artifacts(
@@ -1692,7 +1818,6 @@ def write_final_artifacts(
 def process_segment_batches(
     segments: list[Segment],
     args: argparse.Namespace,
-    outdir: Path,
     base_path: Path,
 ) -> tuple[list[dict[str, Any]], list[Candidate], list[dict[str, str]]]:
     batch_size = resolve_batch_size(len(segments), args)
@@ -1711,23 +1836,21 @@ def process_segment_batches(
         mapping.extend(batch_mapping)
         references = dedupe([*references, *batch_references])
         errors.extend(batch_errors)
-        try:
-            partial_output = write_export_checkpoint(
-                outdir,
-                base_path,
-                args.format,
-                references,
-                allow_incomplete_authors=args.allow_incomplete_authors,
-            )
-        except ValueError as exc:
-            partial_output = None
-            print(f"  Checkpoint not written: {str(exc).splitlines()[0]}", file=sys.stderr)
+        if batch_references:
+            partial_output = make_partial_path(base_path)
+            try:
+                export_references(
+                    references, partial_output, args.format,
+                    allow_incomplete_authors=args.allow_incomplete_authors,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"  Checkpoint not written: {str(exc).splitlines()[0]}", file=sys.stderr)
+            else:
+                print(f"  Checkpoint saved: {partial_output}")
         print(
             f"  Batch {batch_index} done: {sum(len(entry['references']) for entry in batch_mapping)} candidates, "
             f"cumulative {len(references)} unique refs."
         )
-        if partial_output:
-            print(f"  Checkpoint saved: {partial_output}")
     return mapping, references, errors
 
 
@@ -2791,7 +2914,7 @@ def main(argv: list[str]) -> int:
         output_path = outdir / export_filename(args.format, base=name_base or "references")
 
     segments, skipped_segments = limit_segments(segments, args.max_segments or 0)
-    mapping, references, errors = process_segment_batches(segments, args, outdir, output_path)
+    mapping, references, errors = process_segment_batches(segments, args, output_path)
     doi_candidates, doi_errors = fetch_doi_candidates(dois, args)
     errors.extend(doi_errors)
     pubmed_candidates, pubmed_errors = fetch_pubmed_candidates(pmids, args)
@@ -2800,27 +2923,28 @@ def main(argv: list[str]) -> int:
     errors.extend(arxiv_errors)
     references = dedupe([*references, *doi_candidates, *pubmed_candidates, *arxiv_candidates])[: args.max_candidates]
 
-    if (dois or pmids or arxiv_ids) and not references:
-        print("No requested DOI/PMID/arXiv records could be retrieved; no export was written.", file=sys.stderr)
+    if not references:
+        if dois or pmids or arxiv_ids:
+            print("No requested DOI/PMID/arXiv records could be retrieved; no export was written.", file=sys.stderr)
+        elif errors:
+            print("No candidates were retrieved and some sources failed; no export was written.", file=sys.stderr)
+        else:
+            print("No references matched the search and filters; no export was written.")
+            return 0
         for error in errors[:5]:
             print(f"  - {error}", file=sys.stderr)
         return 4
 
     try:
-        if args.format == "bibtex":
-            write_bibtex(references, output_path, allow_incomplete_authors=args.allow_incomplete_authors)
-        elif args.format == "enw":
-            write_enw(references, output_path, allow_incomplete_authors=args.allow_incomplete_authors)
-        elif args.format == "ris":
-            write_ris(references, output_path, allow_incomplete_authors=args.allow_incomplete_authors)
-        else:
-            write_zotero_rdf(references, output_path, allow_incomplete_authors=args.allow_incomplete_authors)
-    except ValueError as exc:
+        export_references(
+            references, output_path, args.format,
+            allow_incomplete_authors=args.allow_incomplete_authors,
+        )
+    except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 3
 
     if args.with_artifacts:
-        artifact_base = outdir / name_base if name_base else outdir / "citation"
         json_path, tsv_path, report_path, html_path = write_final_artifacts(
             mapping,
             references,
