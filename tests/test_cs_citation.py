@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -238,6 +239,68 @@ class DiscoveryPreferenceTests(unittest.TestCase):
             dblp.assert_not_called()
             MODULE.search_segment(segment, MODULE.parse_args(["--domain", "ai"]))
             dblp.assert_called()
+
+
+class MedicalDiscoveryTests(unittest.TestCase):
+    def test_pubmed_search_candidate_keeps_clinical_type_and_exports_as_journal(self):
+        query = "diabetic retinopathy diagnostic accuracy"
+        segment = MODULE.Segment(id="S001", text=query, search_query=query, order=1)
+        args = MODULE.parse_args([
+            "--domain", "medical-ai", "--scope", "journal", "--no-dblp",
+            "--from-year", "2024", "--to-year", "2026", "--per-segment", "1",
+        ])
+        xml = b"""
+        <PubmedArticleSet>
+          <PubmedArticle>
+            <MedlineCitation>
+              <PMID>12345</PMID>
+              <Article>
+                <ArticleTitle>External validation of a screening model</ArticleTitle>
+                <Journal><Title>Example Journal</Title><JournalIssue>
+                  <PubDate><Year>2025</Year></PubDate>
+                </JournalIssue></Journal>
+                <AuthorList><Author><LastName>Smith</LastName><ForeName>Alice</ForeName></Author></AuthorList>
+                <PublicationTypeList><PublicationType>Clinical Trial</PublicationType>
+                  <PublicationType>Journal Article</PublicationType></PublicationTypeList>
+              </Article>
+            </MedlineCitation>
+          </PubmedArticle>
+        </PubmedArticleSet>
+        """
+        with (
+            mock.patch.object(MODULE, "open_pubmed", side_effect=[
+                io.BytesIO(b'{"esearchresult": {"idlist": ["12345"]}}'), io.BytesIO(xml),
+            ]) as pubmed,
+            mock.patch.object(MODULE, "fetch_crossref", return_value=[]),
+        ):
+            results, errors = MODULE.search_segment(segment, args)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        record = results[0]
+        self.assertEqual(record.pmid, "12345")
+        self.assertEqual(record.source_query, query)
+        self.assertEqual(record.publication_types, ["Clinical Trial", "Journal Article"])
+        self.assertTrue(MODULE.build_bibtex_record(record).startswith("@article{"))
+        endpoint, parameters, _ = pubmed.call_args_list[0].args
+        self.assertEqual(endpoint, MODULE.PUBMED_ESEARCH)
+        self.assertEqual(parameters["mindate"], "2024/01/01")
+        self.assertEqual(parameters["maxdate"], "2026/12/31")
+        self.assertEqual(pubmed.call_args_list[1].args[1]["id"], "12345")
+
+    def test_conference_only_medical_search_skips_pubmed(self):
+        query = "medical image segmentation"
+        segment = MODULE.Segment(id="S001", text=query, search_query=query, order=1)
+        args = MODULE.parse_args(["--domain", "medical-ai", "--scope", "conference"])
+        with (
+            mock.patch.object(MODULE, "search_pubmed") as pubmed,
+            mock.patch.object(MODULE, "fetch_crossref", return_value=[]),
+            mock.patch.object(MODULE, "fetch_dblp", return_value=[]) as dblp,
+        ):
+            MODULE.search_segment(segment, args)
+
+        pubmed.assert_not_called()
+        dblp.assert_called()
 
 
 class CrossrefDateTests(unittest.TestCase):

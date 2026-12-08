@@ -1,8 +1,9 @@
 # CS Citation
 
-面向 STEM 论文写作的独立 Agent Skill，重点支持计算机科学和人工智能。它逐条查找能支撑论断的文献，说明证据和引用位置，并可生成 BibTeX、RIS、ENW 或 Zotero RDF。
+面向 STEM 论文写作的独立 Agent Skill，重点支持计算机科学、人工智能和医学 AI。它逐条查找能支撑论断的文献，说明证据和引用位置，并可生成 BibTeX、RIS、ENW 或 Zotero RDF。
 
 - **计算机与 AI**默认优先近五个发表年份，关注 [CCF 推荐目录](https://www.ccf.org.cn/Academic_Evaluation/By_category/) 的 A 类期刊和会议正式长文。直接证据和方法首发文献按论断需要选用。
+- **医学 AI**支持 AI 辅助疾病诊断和用药推荐研究。用 `--domain medical-ai` 检索 PubMed、Crossref 和 DBLP，按模型评测、临床验证和用药证据核验论断。见[医学 AI 引用指南](references/medical-ai.md)。
 - **其他 STEM 学科**按问题选择 Crossref、出版社档案、学会文库、PubMed 或 arXiv 等来源。
 - 将检索候选核验到论文摘要或正文，给出论断、支撑程度和引用位置。脚本可为多个论断批量检索，并按 DOI、PMID 或 arXiv ID 导出已选条目。
 

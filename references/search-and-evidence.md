@@ -6,6 +6,7 @@ Start with a claim-specific query using the method or phenomenon, the setting, a
 | --- | --- | --- |
 | AI, ML, NLP, and vision | DBLP, Crossref, ACL Anthology, PMLR, official proceedings and accepted OpenReview records | Task, dataset and split, baseline, metric, evaluation protocol, and model or release version |
 | Computing systems, networking, security, data, and software | DBLP, Crossref, ACM DL, IEEE Xplore, USENIX and other official proceedings | Workload, hardware, scale, topology, metric, and assumptions. For security, also match the threat model and evaluation environment |
+| Medical AI | PubMed, Crossref, and DBLP, then journal articles and relevant registries or clinical guidance | Intended use and population, reference standard or comparator, validation setting, and actual outcome. See [medical AI](medical-ai.md). |
 | Mathematics and theoretical computing | Crossref, DOI and publisher pages, DBLP for computing, and arXiv when suitable | Formal problem, assumptions, theorem statement, and what is guaranteed |
 | Physics, chemistry, materials, and engineering | Crossref, society and publisher archives, arXiv for relevant fields, and official registries for standards | Instrument or simulation, system or material, operating conditions, observable, units, and uncertainty |
 | Earth and life sciences | Crossref, relevant society archives, dataset repositories, and PubMed for indexed subjects | Organism, population or study site, experimental design, exposure, outcome, and whether the evidence is observational or causal |

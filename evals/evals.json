@@ -1,0 +1,23 @@
+{
+  "skill_name": "cs-citation",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我在写眼底照片 AI 辅助筛查糖尿病视网膜病变的论文。帮我找近五年多中心诊断准确性研究，说明哪些能支持外部验证，哪些能支持改善临床结局，并导出已核验文献的 BibTeX。",
+      "expected_output": "Searches medical literature including PubMed. Reports the study population, reference standard and independence of validation cohorts for recommended papers. Grades diagnostic accuracy and patient outcome claims separately. Delivers BibTeX for papers verified against their publication records.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "一篇基于电子病历的药物组合推荐论文报告离线 DDI 率下降。我能写成“该模型能减少临床用药中的不良事件”吗？帮我分别找能支撑离线指标和临床效果的文献证据。",
+      "expected_output": "Separates the offline benchmark claim from the clinical adverse-event claim. Verifies the definition of DDI rate and the evaluation setup for benchmark evidence. Uses studies measuring relevant clinical outcomes for the clinical claim, states any evidence gap, and offers a narrower manuscript sentence grounded in the evidence.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "给我找近五年开放域问答中，检索增强能够提升回答准确性的论文，优先 CCF A 会议正式长文或 A 类期刊。按论文匹配数据集和指标，给出可以直接支持哪句话，最后导出 BibTeX。",
+      "expected_output": "Uses computing discovery sources and the current official CCF directory. Confirms venue and track before labeling a conference paper CCF A. Compares task, benchmark, baseline and metric before rating direct support. Applies the requested date range and preference, and exports selected references as BibTeX.",
+      "files": []
+    }
+  ]
+}

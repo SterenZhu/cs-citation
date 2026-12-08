@@ -32,6 +32,8 @@ CROSSREF_API = "https://api.crossref.org/works"
 DBLP_API = "https://dblp.org/search/publ/api"
 ARXIV_API = "https://export.arxiv.org/api/query"
 PUBMED_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+PUBMED_ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+last_pubmed_request = 0.0
 USER_AGENT = "codex-cs-citation/2.0 (mailto:unknown@example.com)"
 EXPORT_FORMAT_CHOICES = ("bibtex", "bib", "enw", "ris", "zotero-rdf", "rdf")
 DEFAULT_EXPORT_FORMAT = "bibtex"
@@ -59,6 +61,7 @@ SCOPE_CHOICES = ("broad", "peer-reviewed", "journal", "conference", "preprint")
 COMPUTING_DOMAINS = (
     "cs",
     "ai",
+    "medical-ai",
     "security",
     "blockchain",
     "systems",
@@ -145,6 +148,7 @@ class Candidate:
     arxiv_id: str = ""
     dblp_key: str = ""
     publisher: str = ""
+    publication_types: list[str] = field(default_factory=list)
 
     @property
     def doi_url(self) -> str:
@@ -218,6 +222,7 @@ class Candidate:
             "authors": self.authors,
             "abstract": self.abstract,
             "type": self.type,
+            "publication_types": self.publication_types,
             "score": self.score,
             "source_query": self.source_query,
             "source_catalog": self.source_catalog,
@@ -963,7 +968,7 @@ def pubmed_authors(article: ET.Element) -> tuple[list[str], list[str]]:
     return authors, warnings
 
 
-def candidate_from_pubmed(article: ET.Element) -> Candidate | None:
+def candidate_from_pubmed(article: ET.Element, source_query: str = "") -> Candidate | None:
     article_node = article.find("MedlineCitation/Article")
     if article_node is None:
         return None
@@ -990,10 +995,18 @@ def candidate_from_pubmed(article: ET.Element) -> Candidate | None:
     abstract = " ".join(
         xml_text(node) for node in article_node.findall("Abstract/AbstractText") if xml_text(node)
     )
+    publication_types = [
+        name for node in article_node.findall("PublicationTypeList/PublicationType")
+        if (name := xml_text(node))
+    ]
+    work_type = (
+        "preprint" if any(name.casefold() == "preprint" for name in publication_types)
+        else "journal-article"
+    )
     return Candidate(
         title=title,
         journal=normalize_title(journal),
-        family=publication_family(journal, "journal-article", "PubMed"),
+        family=publication_family(journal, work_type, "PubMed"),
         year=year,
         y1=y1,
         doi=doi,
@@ -1005,31 +1018,58 @@ def candidate_from_pubmed(article: ET.Element) -> Candidate | None:
         issn=xml_text(article_node.find("Journal/ISSN")),
         authors=authors,
         abstract=abstract,
-        type=xml_text(article_node.find("PublicationTypeList/PublicationType")) or "journal-article",
+        type=work_type,
         score=0.0,
-        source_query=f"pmid:{pmid}",
+        source_query=source_query or f"pmid:{pmid}",
         pmid=pmid,
         source_catalog="PubMed",
         author_warnings=warnings,
+        publication_types=publication_types,
     )
+
+
+def open_pubmed(endpoint: str, params: dict[str, str], email: str | None):
+    global last_pubmed_request
+    request_params = {"db": "pubmed", "tool": "cs-citation", **params}
+    if email:
+        request_params["email"] = email
+    request = Request(f"{endpoint}?{urlencode(request_params)}", headers={"User-Agent": USER_AGENT})
+    # NCBI permits at most three E-utility requests per second without an API key.
+    remaining = 0.35 - (time.monotonic() - last_pubmed_request)
+    if remaining > 0:
+        time.sleep(remaining)
+    last_pubmed_request = time.monotonic()
+    return open_url(request, timeout=45)
 
 
 def fetch_pubmed(pmids: list[str], email: str | None = None) -> list[ET.Element]:
-    params = {
-        "db": "pubmed",
-        "id": ",".join(pmids),
-        "retmode": "xml",
-        "tool": "cs-citation",
-    }
-    if email:
-        params["email"] = email
-    request = Request(
-        f"{PUBMED_EFETCH}?{urlencode(params)}",
-        headers={"User-Agent": USER_AGENT if not email else f"codex-cs-citation/2.0 (mailto:{email})"},
-    )
-    with open_url(request, timeout=45) as response:
+    params = {"id": ",".join(pmids), "retmode": "xml"}
+    with open_pubmed(PUBMED_EFETCH, params, email) as response:
         root = ET.fromstring(response.read())
     return list(root.findall("PubmedArticle"))
+
+
+def search_pubmed(
+    query: str,
+    rows: int,
+    email: str | None = None,
+    from_year: int | None = None,
+    to_year: int | None = None,
+) -> list[ET.Element]:
+    params = {"term": query, "retmode": "json", "retmax": str(min(rows, 100)), "sort": "relevance"}
+    if from_year is not None or to_year is not None:
+        params.update(
+            datetype="pdat",
+            mindate=f"{from_year}/01/01" if from_year is not None else "1000",
+            maxdate=f"{to_year}/12/31" if to_year is not None else "3000",
+        )
+    with open_pubmed(PUBMED_ESEARCH, params, email) as response:
+        data = json.load(response)
+    result = data.get("esearchresult")
+    if result is None:
+        raise ValueError(f"PubMed search failed: {data.get('error') or 'missing search results'}")
+    pmids = result["idlist"]
+    return fetch_pubmed(pmids, email=email) if pmids else []
 
 
 def dedupe(candidates: list[Candidate]) -> list[Candidate]:
@@ -1483,11 +1523,36 @@ def search_segment(segment: Segment, args: argparse.Namespace) -> tuple[list[Can
     queries = [segment.search_query, *fallback_queries_from_segment(segment.text)]
     seen_queries: set[str] = set()
     ranked: list[Candidate] = []
+    use_pubmed = args.domain == "medical-ai" and args.scope in {"broad", "journal", "peer-reviewed"}
     for query in queries:
         normalized_query = query.strip().lower()
         if not normalized_query or normalized_query in seen_queries:
             continue
         seen_queries.add(normalized_query)
+        if use_pubmed:
+            try:
+                articles = retry_with_backoff(
+                    lambda: search_pubmed(
+                        query,
+                        rows=args.rows,
+                        email=args.ncbi_email or args.mailto,
+                        from_year=args.from_year,
+                        to_year=args.to_year,
+                    ),
+                    max_retries=args.max_retries,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"segment_id": segment.id, "source": "PubMed", "query": query, "error": str(exc)})
+                articles = []
+            for article in articles:
+                candidate = candidate_from_pubmed(article, source_query=query)
+                if (
+                    candidate
+                    and in_scope(candidate, args.scope, include_preprints=args.include_preprints)
+                    and venue_allowed(candidate, args.venue)
+                    and year_allowed(candidate, args.from_year, args.to_year)
+                ):
+                    candidates.append(candidate)
         try:
             items = retry_with_backoff(
                 lambda: fetch_crossref(
@@ -2657,7 +2722,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--arxiv", action="append", help="Known arXiv identifier or URL to fetch and export. Can be repeated.")
     parser.add_argument("--arxiv-file", help="UTF-8 text file with one arXiv identifier per line.")
     parser.add_argument("--scope", choices=SCOPE_CHOICES, default="peer-reviewed")
-    parser.add_argument("--domain", choices=DOMAIN_CHOICES, default="general", help="Field profile. Computing profiles add DBLP and prioritize the latest five publication years.")
+    parser.add_argument("--domain", choices=DOMAIN_CHOICES, default="general", help="Field profile. Computing profiles add DBLP and prioritize recent publications. Medical AI also adds PubMed.")
     parser.add_argument("--prefer-venue", action="append", help="Exact venue title or alias to rank higher while keeping other venues eligible. Can be repeated.")
     parser.add_argument("--venue", action="append", help="Exact venue title to retain. Can be repeated; omit for no venue whitelist.")
     parser.add_argument("--include-preprints", action="store_true", help="Add arXiv preprints to broad or peer-reviewed searches, clearly labeled as preprints.")
@@ -2677,7 +2742,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--from-year", type=int, help="Earliest publication year.")
     parser.add_argument("--to-year", type=int, help="Latest publication year.")
     parser.add_argument("--mailto", help="Email for Crossref polite pool.")
-    parser.add_argument("--ncbi-email", help="Contact email sent to NCBI E-utilities for PMID requests.")
+    parser.add_argument("--ncbi-email", help="Contact email sent to NCBI E-utilities for PubMed search and PMID requests.")
     parser.add_argument(
         "--allow-incomplete-authors",
         action="store_true",
