@@ -1,0 +1,261 @@
+# Export tests adapted from Yuan1z0825/nature-skills (Apache-2.0).
+# Extended for computer-science and STEM search profiles.
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+import xml.etree.ElementTree as ET
+
+
+SCRIPT = Path(__file__).parents[1] / "scripts" / "cs_citation.py"
+SPEC = importlib.util.spec_from_file_location("cs_citation_under_test", SCRIPT)
+assert SPEC and SPEC.loader
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MODULE
+SPEC.loader.exec_module(MODULE)
+
+
+def candidate(**overrides):
+    values = {
+        "title": "A complete computer-science reference",
+        "journal": "Proceedings of the Example Conference",
+        "family": "Conference",
+        "year": "2026",
+        "y1": "2026/01/01",
+        "doi": "10.1000/example",
+        "url": "",
+        "volume": "",
+        "issue": "",
+        "start_page": "10",
+        "end_page": "18",
+        "issn": "",
+        "authors": ["Smith, Alice", "Chen, Rui"],
+        "abstract": "",
+        "type": "proceedings-article",
+        "score": 0.0,
+        "source_query": "test",
+    }
+    values.update(overrides)
+    return MODULE.Candidate(**values)
+
+
+class ExportTests(unittest.TestCase):
+    def test_bibtex_is_the_default(self):
+        self.assertEqual(MODULE.DEFAULT_EXPORT_FORMAT, "bibtex")
+        self.assertEqual(MODULE.infer_export_format(None), "bibtex")
+        self.assertEqual(MODULE.infer_export_format(Path("refs.bib")), "bibtex")
+        self.assertEqual(MODULE.export_filename("bibtex"), "references.bib")
+
+    def test_conference_candidate_exports_as_inproceedings(self):
+        record = MODULE.build_bibtex_record(candidate())
+        self.assertTrue(record.startswith("@inproceedings{"))
+        self.assertIn("booktitle = {Proceedings of the Example Conference}", record)
+        self.assertIn("author = {Smith, Alice and Chen, Rui}", record)
+        self.assertIn("doi = {10.1000/example}", record)
+
+    def test_journal_and_preprint_entry_types(self):
+        journal = candidate(type="journal-article", journal="IEEE Transactions on Example")
+        preprint = candidate(
+            type="preprint",
+            family="Preprint",
+            journal="arXiv",
+            doi="",
+            arxiv_id="2601.01234v2",
+            url="https://arxiv.org/abs/2601.01234v2",
+        )
+        self.assertTrue(MODULE.build_bibtex_record(journal).startswith("@article{"))
+        preprint_record = MODULE.build_bibtex_record(preprint)
+        self.assertTrue(preprint_record.startswith("@misc{"))
+        self.assertIn("eprint = {2601.01234v2}", preprint_record)
+        self.assertIn("archivePrefix = {arXiv}", preprint_record)
+
+    def test_ris_uses_conference_type_and_traceable_ids(self):
+        item = candidate(dblp_key="conf/example/Smith26", arxiv_id="2601.01234")
+        record = MODULE.build_ris_record(item)
+        self.assertIn("TY  - CONF", record)
+        self.assertIn("AN  - DBLP:conf/example/Smith26", record)
+        self.assertIn("AN  - arXiv:2601.01234", record)
+
+    def test_complete_display_names_are_allowed_but_surname_only_is_blocked(self):
+        MODULE.validate_author_integrity([candidate(authors=["Alice Smith", "Rui Chen"])])
+        with self.assertRaisesRegex(ValueError, "Author metadata integrity check failed"):
+            MODULE.validate_author_integrity([candidate(authors=["Smith"], author_warnings=[])])
+
+    def test_write_bibtex_makes_duplicate_keys_unique(self):
+        first = candidate(doi="10.1000/a")
+        second = candidate(title="A second reference", doi="10.1000/b")
+        with mock.patch.object(
+            MODULE.Candidate,
+            "zotero_citation_key",
+            new_callable=mock.PropertyMock,
+            return_value="smithExample2026",
+        ):
+            with mock.patch.object(Path, "write_text") as write_text:
+                output = Path("references.bib")
+                MODULE.write_bibtex([first, second], output)
+                text = write_text.call_args.args[0]
+        self.assertIn("@inproceedings{smithExample2026,", text)
+        self.assertIn("@inproceedings{smithExample20262,", text)
+
+
+class MetadataParsingTests(unittest.TestCase):
+    def test_crossref_preserves_authors_and_conference_type(self):
+        item = {
+            "title": ["Conference metadata test"],
+            "container-title": ["Proceedings of the Example Conference"],
+            "published": {"date-parts": [[2026, 2, 3]]},
+            "DOI": "10.1000/conference",
+            "type": "proceedings-article",
+            "publisher": "Example Society",
+            "author": [
+                {"family": "Smith", "given": "Alice", "suffix": "Jr."},
+                {"name": "Example Consortium"},
+            ],
+        }
+        result = MODULE.candidate_from_crossref(item, "test query")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.type, "proceedings-article")
+        self.assertEqual(result.family, "Conference")
+        self.assertEqual(result.authors, ["Smith, Alice, Jr.", "Example Consortium,"])
+        self.assertEqual(result.publisher, "Example Society")
+
+    def test_dblp_parser_handles_conference_records(self):
+        hit = {
+            "@score": "9.5",
+            "info": {
+                "authors": {"author": [{"text": "Alice Smith"}, {"text": "Rui Chen"}]},
+                "title": "A DBLP Conference Paper.",
+                "venue": "ExampleConf",
+                "pages": "10-18",
+                "year": "2026",
+                "type": "Conference and Workshop Papers",
+                "key": "conf/example/SmithC26",
+                "doi": "10.1000/dblp",
+                "ee": "https://doi.org/10.1000/dblp",
+            },
+        }
+        result = MODULE.candidate_from_dblp(hit, "test query")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.type, "proceedings-article")
+        self.assertEqual(result.authors, ["Alice Smith", "Rui Chen"])
+        self.assertEqual(result.dblp_key, "conf/example/SmithC26")
+        self.assertEqual(result.author_warnings, [])
+
+    def test_arxiv_parser_keeps_version_and_abstract(self):
+        xml = """
+        <entry xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+          <id>https://arxiv.org/abs/2601.01234v2</id>
+          <updated>2026-01-10T00:00:00Z</updated>
+          <published>2026-01-05T00:00:00Z</published>
+          <title>An arXiv Computer Science Paper</title>
+          <summary>We evaluate the method on an example benchmark.</summary>
+          <author><name>Alice Smith</name></author>
+          <author><name>Rui Chen</name></author>
+          <arxiv:doi>10.1000/final</arxiv:doi>
+        </entry>
+        """
+        result = MODULE.candidate_from_arxiv(ET.fromstring(xml), "test query")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.arxiv_id, "2601.01234v2")
+        self.assertEqual(result.type, "preprint")
+        self.assertEqual(result.doi, "10.1000/final")
+        self.assertIn("example benchmark", result.abstract)
+
+    def test_published_version_wins_over_title_equivalent_preprint(self):
+        preprint = candidate(type="preprint", doi="", arxiv_id="2601.01234", family="Preprint")
+        published = candidate(type="proceedings-article", doi="10.1000/final", family="Conference")
+        result = MODULE.dedupe([preprint, published])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].doi, "10.1000/final")
+
+
+class ScopeAndInputTests(unittest.TestCase):
+    def test_scope_filters_publication_types(self):
+        journal = candidate(type="journal-article")
+        conference = candidate(type="proceedings-article")
+        preprint = candidate(type="preprint", doi="", arxiv_id="2601.01234")
+        self.assertTrue(MODULE.in_scope(journal, "peer-reviewed"))
+        self.assertTrue(MODULE.in_scope(conference, "peer-reviewed"))
+        self.assertFalse(MODULE.in_scope(preprint, "peer-reviewed"))
+        self.assertTrue(MODULE.in_scope(preprint, "peer-reviewed", include_preprints=True))
+        self.assertTrue(MODULE.in_scope(conference, "conference"))
+        self.assertFalse(MODULE.in_scope(journal, "conference"))
+
+    def test_exact_venue_filter(self):
+        item = candidate(journal="USENIX Security Symposium")
+        self.assertTrue(MODULE.venue_allowed(item, ["usenix security symposium"]))
+        self.assertFalse(MODULE.venue_allowed(item, ["ACM CCS"]))
+
+    def test_arxiv_ids_normalize_urls_and_reject_invalid_values(self):
+        args = argparse.Namespace(
+            arxiv=["arXiv:2601.01234v2", "https://arxiv.org/abs/cs/9901001", "2601.01234v2"],
+            arxiv_file=None,
+        )
+        self.assertEqual(MODULE.read_arxiv_ids(args), ["2601.01234v2", "cs/9901001"])
+        args.arxiv = ["not-an-arxiv-id"]
+        with self.assertRaisesRegex(ValueError, "Invalid arXiv identifier"):
+            MODULE.read_arxiv_ids(args)
+
+    def test_failed_explicit_arxiv_does_not_write_empty_success_export(self):
+        output = Path(__file__).parent / "_never_written.bib"
+        with mock.patch.object(
+            MODULE,
+            "fetch_arxiv_candidates",
+            return_value=([], [{"arxiv_id": "2601.01234", "error": "network unavailable"}]),
+        ):
+            code = MODULE.main(["--arxiv", "2601.01234", "--output-file", str(output), "--sleep", "0"])
+        self.assertEqual(code, 4)
+        self.assertFalse(output.exists())
+
+
+class DiscoveryPreferenceTests(unittest.TestCase):
+    def test_computing_prefers_recent_records_and_verified_venue_names(self):
+        current_year = MODULE.date.today().year
+        old_preferred = candidate(journal="ACL", year=str(current_year - 8))
+        recent_other = candidate(journal="Other", year=str(current_year))
+        recent_preferred = candidate(journal="acl", year=str(current_year - 1))
+        candidates = [old_preferred, recent_other, recent_preferred]
+
+        computing = MODULE.parse_args(["--domain", "ai", "--prefer-venue", "ACL"])
+        self.assertEqual(
+            MODULE.rank_candidates(candidates, computing),
+            [recent_preferred, recent_other, old_preferred],
+        )
+        physics = MODULE.parse_args(["--domain", "physics"])
+        self.assertEqual(MODULE.rank_candidates(candidates, physics), candidates)
+
+    def test_only_computing_profiles_search_dblp_by_default(self):
+        segment = MODULE.Segment(id="S001", text="topological phases", search_query="topological phases", order=1)
+        with (
+            mock.patch.object(MODULE, "fetch_crossref", return_value=[]),
+            mock.patch.object(MODULE, "fetch_dblp", return_value=[]) as dblp,
+        ):
+            MODULE.search_segment(segment, MODULE.parse_args(["--domain", "physics"]))
+            dblp.assert_not_called()
+            MODULE.search_segment(segment, MODULE.parse_args(["--domain", "ai"]))
+            dblp.assert_called()
+
+
+class CrossrefDateTests(unittest.TestCase):
+    def test_unknown_date_falls_through_to_a_later_date_field(self):
+        item = {"published-print": {"date-parts": [[None]]}, "issued": {"date-parts": [[2021, 5]]}}
+        self.assertEqual(MODULE.year_from_item(item), "2021")
+        self.assertEqual(MODULE.y1_from_item(item), "2021/05/01")
+
+    def test_null_date_objects_and_years_are_omitted(self):
+        item = {"published": None, "issued": {"date-parts": [[None]]}}
+        self.assertEqual(MODULE.year_from_item(item), "")
+        self.assertEqual(MODULE.y1_from_item(item), "")
+
+    def test_null_month_retains_year(self):
+        item = {"issued": {"date-parts": [[2021, None]]}}
+        self.assertEqual(MODULE.year_from_item(item), "2021")
+        self.assertEqual(MODULE.y1_from_item(item), "2021/01/01")
+
+
+if __name__ == "__main__":
+    unittest.main()

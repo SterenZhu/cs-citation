@@ -1,0 +1,4 @@
+interface:
+  display_name: "CS Citation"
+  short_description: "Verify STEM citations and prioritize recent CCF A research"
+  default_prompt: "Use $cs-citation to find recent CCF A papers supporting this AI manuscript passage and export the verified references as BibTeX."
